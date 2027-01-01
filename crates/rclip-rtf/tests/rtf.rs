@@ -653,6 +653,41 @@ fn a_code_page_with_a_table_decodes_where_phase_0_substituted() {
 }
 
 #[test]
+#[cfg(feature = "codepage")]
+fn font_charset_follows_the_selected_and_default_font() {
+    // The same bytes mean different letters in each font. Mix raw and
+    // escaped bytes with a Unicode fallback, a nested font and a reset.
+    let src = b"{\\rtf1\\ansi\\ansicpg1252\\deff7\
+        {\\fonttbl{\\f0\\fnil\\fcharset0 Arial;}{\\f7\\fnil\\fcharset204 Arial Cyr;}}\
+        \\'cc\xe8\\'f0 {\\f0 Caf\\'e9} \\u1052\\'cc\\'e8\\'f0\\par\\f0\\'e9\\plain\\'e9}";
+    let doc = Document::parse(src).unwrap();
+    assert_eq!(doc.text, "Мир Café Мир\néй");
+    assert_eq!(doc.codepage, Codepage::Windows1252);
+}
+
+#[test]
+fn font_codepage_overrides_charset_and_stops_at_the_next_entry() {
+    let src = br"{\rtf1\ansi{\fonttbl\f9\fnil\fcharset0\cpg819 A;\f2\fnil B;}\f9\'80\f2\'80}";
+    assert_eq!(text_of(src), "\u{80}€");
+}
+
+#[test]
+fn font_without_charset_tracks_changes_to_the_document_codepage() {
+    let src = br"{\rtf1\ansi{\fonttbl{\f0\fnil A;}}\f0\'80\ansicpg819\'80\ansi\'80}";
+    assert_eq!(text_of(src), "€\u{80}€");
+}
+
+#[test]
+fn font_charset_applies_to_the_name_and_body_but_not_to_other_fonts() {
+    // ISO-8859-1 has no euro sign; the ANSI font does.
+    let src = br"{\rtf1\ansi\ansicpg819{\fonttbl{\f3\fnil\fcharset0 Euro\'80;}{\f4\fnil B;}}
+\f3\'80\f4\'80}";
+    let doc = Document::parse(src).unwrap();
+    assert_eq!(doc.font(3).unwrap().name, "Euro€");
+    assert_eq!(doc.text, "€\u{80}");
+}
+
+#[test]
 fn latin1_and_1252_differ_where_they_should() {
     assert_eq!(
         text_of(b"{\\rtf1\\ansi\\ansicpg28591 \\'80}"),

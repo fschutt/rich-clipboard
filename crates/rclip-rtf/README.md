@@ -130,6 +130,10 @@ variant rather than thirteen, so adding an encoding cannot break a caller's `mat
 page nothing implements is still reported as the number it was. Ask `is_supported()` rather than
 matching on the variant, and `encoding()` for the `rclip-codepage` handle.
 
+For `\'hh` and raw high bytes, the selected font's `\cpgN` takes precedence over its
+`\fcharsetN`, then the document code page applies. This also covers the default font
+(`\deffN`) and font names. Unicode `\uN` escapes do not depend on the font's code page.
+
 Two things the feature does **not** change. A code page nothing implements (KOI8-R, say) still
 decodes to `None`/U+FFFD rather than being approximated. And `is_supported()` never meant
 "decodes every byte": Windows-1253 assigns no character to `0xAA`, so `decode` returns `None`

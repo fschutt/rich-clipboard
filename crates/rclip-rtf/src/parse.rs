@@ -183,6 +183,9 @@ pub struct Parser<'a> {
     queued: Option<StyledRun<'a>>,
     codepage: Codepage,
     default_font: Option<u16>,
+    /// Borrow the table and cache recent lookups, not one slot per font id.
+    font_entries: &'a [u8],
+    font_pages: [Option<(u16, Codepage)>; 8],
     done: bool,
 }
 
@@ -217,11 +220,14 @@ impl<'a> Parser<'a> {
             queued: None,
             codepage: Codepage::default(),
             default_font: None,
+            font_entries: &[],
+            font_pages: [None; 8],
             done: false,
         }
     }
 
-    /// The code page in effect, which `\ansicpgN` may have changed mid-stream.
+    /// The document code page. A font's `\cpgN` or `\fcharsetN` overrides
+    /// it for bytes in that font without changing the document default.
     #[must_use]
     pub const fn codepage(&self) -> Codepage {
         self.codepage
@@ -282,6 +288,34 @@ impl<'a> Parser<'a> {
 
     fn in_body(&self) -> bool {
         self.cur().dest == Dest::Body
+    }
+
+    fn set_codepage(&mut self, page: Codepage) {
+        // Cached entries include fonts that inherited the document code page.
+        if page != self.codepage {
+            self.codepage = page;
+            self.font_pages.fill(None);
+        }
+    }
+
+    /// Only legacy high bytes need a font lookup. The font id already
+    /// follows group save/restore and `\plain` through `CharProps`.
+    fn decode_byte(&mut self, b: u8) -> char {
+        if b.is_ascii() || self.font_entries.is_empty() {
+            return self.codepage.decode_lossy(b);
+        }
+        let Some(id) = self.cur().props.font.or(self.default_font) else {
+            return self.codepage.decode_lossy(b);
+        };
+        for &(key, page) in self.font_pages.iter().flatten() {
+            if key == id {
+                return page.decode_lossy(b);
+            }
+        }
+        let page = crate::tables::font_codepage(self.font_entries, id, self.codepage);
+        self.font_pages.rotate_right(1);
+        self.font_pages[0] = Some((id, page));
+        page.decode_lossy(b)
     }
 
     /// Consume `token` against the outstanding `\ucN` skip count.
@@ -405,6 +439,10 @@ impl<'a> Parser<'a> {
         // Destination words switch the current group away from body text even
         // without a `\*`: `{\fonttbl ...}` is not document content.
         if control::is_known_destination(name) {
+            if name == "fonttbl" && self.in_body() {
+                self.font_entries = self.tok.remaining();
+                self.font_pages.fill(None);
+            }
             self.cur_mut().dest = Dest::Known;
             return None;
         }
@@ -471,15 +509,15 @@ impl<'a> Parser<'a> {
             }
             "u" => return self.unicode(param.unwrap_or(0), offset),
 
-            "ansi" => self.codepage = Codepage::Windows1252,
+            "ansi" => self.set_codepage(Codepage::Windows1252),
             "ansicpg" => {
                 if let Some(p) = param {
-                    self.codepage = Codepage::from_ansicpg(p.clamp(0, 0xFFFF) as u16);
+                    self.set_codepage(Codepage::from_ansicpg(p.clamp(0, 0xFFFF) as u16));
                 }
             }
-            "mac" => self.codepage = Codepage::Unsupported(10000),
-            "pc" => self.codepage = Codepage::Unsupported(437),
-            "pca" => self.codepage = Codepage::Unsupported(850),
+            "mac" => self.set_codepage(Codepage::Unsupported(10000)),
+            "pc" => self.set_codepage(Codepage::Unsupported(437)),
+            "pca" => self.set_codepage(Codepage::Unsupported(850)),
             "deff" => self.default_font = param.map(|p| p.clamp(0, 0xFFFF) as u16),
 
             _ => {
@@ -588,29 +626,26 @@ impl<'a> Iterator for Parser<'a> {
                     if !self.in_body() {
                         continue;
                     }
-                    let c = self.codepage.decode_lossy(b);
+                    let c = self.decode_byte(b);
                     self.emit(RunText::Char(c), offset)
                 }
                 Token::ControlSymbol(sym) => {
+                    if !self.in_body() {
+                        continue;
+                    }
                     let c = match sym {
                         ControlSymbol::Literal(c) => c,
-                        ControlSymbol::HexByte(b) => self.codepage.decode_lossy(b),
+                        ControlSymbol::HexByte(b) => self.decode_byte(b),
                         ControlSymbol::NonBreakingSpace => '\u{00A0}',
                         ControlSymbol::OptionalHyphen => '\u{00AD}',
                         ControlSymbol::NonBreakingHyphen => '\u{2011}',
                         ControlSymbol::EmbeddedParagraph => {
-                            if !self.in_body() {
-                                continue;
-                            }
                             let run = self.emit(RunText::ParagraphBreak, offset);
                             return Some(Ok(run));
                         }
                         // `\|`, `\:` and friends carry no text.
                         ControlSymbol::Other(_) | ControlSymbol::Ignorable => continue,
                     };
-                    if !self.in_body() {
-                        continue;
-                    }
                     self.emit(RunText::Char(c), offset)
                 }
             };

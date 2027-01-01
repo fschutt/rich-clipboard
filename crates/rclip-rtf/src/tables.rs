@@ -142,12 +142,13 @@ pub struct FontTable<'a> {
     id: Option<u16>,
     family: FontFamily,
     charset: Option<u16>,
+    cpg: Option<Codepage>,
 }
 
 /// Read the `\fonttbl` destination.
 ///
-/// `codepage` is what `\'hh` inside a font name decodes as; get it from
-/// [`crate::header`].
+/// `codepage` is the fallback for fonts without a code page of their own;
+/// get it from [`crate::header`].
 #[must_use]
 pub fn fonts(input: &[u8], codepage: Codepage) -> FontTable<'_> {
     FontTable {
@@ -164,7 +165,59 @@ pub fn fonts(input: &[u8], codepage: Codepage) -> FontTable<'_> {
         id: None,
         family: FontFamily::Nil,
         charset: None,
+        cpg: None,
     }
+}
+
+/// RTF 1.9.1, pp. 19–20: `\fcharsetN` is a Windows charset, not a
+/// code-page number. Keep unsupported pages distinct from the document
+/// default so their bytes don't turn into plausible but wrong letters.
+fn charset_codepage(charset: u16) -> Option<Codepage> {
+    Some(Codepage::from_ansicpg(match charset {
+        0 => 1252,
+        2 => 42,
+        77 => 10000,
+        78 => 10001,
+        79 => 10003,
+        80 => 10008,
+        81 => 10002,
+        83 => 10005,
+        84 => 10004,
+        85 => 10006,
+        86 => 10081,
+        87 => 10021,
+        88 => 10029,
+        89 => 10007,
+        128 => 932,
+        129 => 949,
+        130 => 1361,
+        134 => 936,
+        136 => 950,
+        161 => 1253,
+        162 => 1254,
+        163 => 1258,
+        177 => 1255,
+        178 => 1256,
+        186 => 1257,
+        204 => 1251,
+        222 => 874,
+        238 => 1250,
+        254 => 437,
+        255 => 850,
+        _ => return None, // DEFAULT_CHARSET (1) or unspecified mapping
+    }))
+}
+
+/// Start just after `\fonttbl`, without searching the rest of the document.
+pub(crate) fn font_codepage(entries: &[u8], id: u16, default: Codepage) -> Codepage {
+    FontTable {
+        inside: true,
+        depth: 1,
+        table_depth: 1,
+        ..fonts(entries, default)
+    }
+    .find(|font| font.id == id)
+    .map_or(default, |font| font.name.codepage())
 }
 
 impl<'a> FontTable<'a> {
@@ -175,11 +228,17 @@ impl<'a> FontTable<'a> {
             .input
             .slice_at(self.name_start, end.saturating_sub(self.name_start))
             .unwrap_or_default();
+        // An explicit `\cpgN` supersedes the charset, regardless of order.
+        let codepage = self
+            .cpg
+            .take()
+            .or_else(|| self.charset.and_then(charset_codepage))
+            .unwrap_or(self.codepage);
         let font = Font {
             id,
             family: self.family,
             charset: self.charset,
-            name: RtfText::new(trim_ascii(raw), self.codepage),
+            name: RtfText::new(trim_ascii(raw), codepage),
         };
         self.family = FontFamily::Nil;
         self.charset = None;
@@ -222,6 +281,7 @@ impl<'a> Iterator for FontTable<'a> {
                         self.id = None;
                         self.family = FontFamily::Nil;
                         self.charset = None;
+                        self.cpg = None;
                         self.name_start = self.tok.pos();
                     }
                 }
@@ -256,6 +316,11 @@ impl<'a> Iterator for FontTable<'a> {
                     match name {
                         "f" => self.id = param.map(|p| p.clamp(0, 0xFFFF) as u16),
                         "fcharset" => self.charset = param.map(|p| p.clamp(0, 0xFFFF) as u16),
+                        // A nested `\fontfile` can have its own `\cpgN`.
+                        "cpg" if self.depth <= self.table_depth + 1 => {
+                            self.cpg =
+                                param.map(|p| Codepage::from_ansicpg(p.clamp(0, 0xFFFF) as u16));
+                        }
                         // `\uN` is *part of* the name, not a keyword in front
                         // of it: a font whose name has a character outside the
                         // document's code page is written `{\f1\fnil\uc0

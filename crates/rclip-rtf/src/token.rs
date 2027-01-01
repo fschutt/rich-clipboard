@@ -119,6 +119,10 @@ impl<'a> Tokenizer<'a> {
         self.r.pos()
     }
 
+    pub(crate) fn remaining(&self) -> &'a [u8] {
+        self.r.remaining()
+    }
+
     fn fail(&mut self, kind: ErrorKind, at: usize) -> Option<Result<Token<'a>>> {
         self.done = true;
         Some(Err(Error::new(kind, at)))
